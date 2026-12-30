@@ -1,0 +1,16 @@
+services:
+  synth-md:
+    build: .
+    environment:
+      NODE_ENV: ${NODE_ENV:?Set NODE_ENV explicitly to development or test}
+      SYNTH_MODE: ${SYNTH_MODE:-wave}
+      SYNTH_SEED: "${SYNTH_SEED:-1}"
+      SYNTH_HISTORY_DAYS: "${SYNTH_HISTORY_DAYS:-90}"
+      SYNTH_EPOCH: "${SYNTH_EPOCH:-2026-01-01T00:00:00.000Z}"
+      SYNTH_TICK_MS: "${SYNTH_TICK_MS:-1000}"
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ports:
+      - "127.0.0.1:8090:8090"

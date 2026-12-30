@@ -1,6 +1,10 @@
+import { createServer } from 'node:http'
+import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import { MINUTE } from './catalogue.js'
 import { timestamp } from './clock.js'
+import { Engine } from './engine.js'
+import { history } from './historyHttp.js'
 import { modes, readScript } from './modes.js'
 
 export function guard(env) {
@@ -39,5 +43,37 @@ export function config(args, env) {
     scripts: mode === 'script' ? readScript(values.script) : null,
     frozen: now !== null,
     now: now === null ? Date.now : () => now
+  }
+}
+
+export function createService(cfg, handleRequest = history) {
+  guard(process.env)
+  const engine = new Engine(cfg)
+  const server = createServer((req, res) => {
+    handleRequest(req, res, engine).catch(() => {
+      if (!res.headersSent) res.writeHead(500)
+      res.end()
+    })
+  })
+  server.shutdown = () => server.close()
+  return server
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try {
+    const cfg = config(process.argv.slice(2), process.env)
+    const server = createService(cfg)
+    server.on('error', () => {
+      console.error('synth-md failed to listen')
+      process.exitCode = 1
+    })
+    process.once('SIGTERM', () => server.shutdown())
+    process.once('SIGINT', () => server.shutdown())
+    server.listen(cfg.port, cfg.bind, () => {
+      console.log(JSON.stringify({ synthetic: true, mode: cfg.mode, bind: cfg.bind, port: cfg.port, fault: cfg.fault }))
+    })
+  } catch {
+    console.error('Refusing to start. Require NODE_ENV=development or test and valid synth-md options.')
+    process.exitCode = 1
   }
 }

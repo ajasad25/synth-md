@@ -1,11 +1,21 @@
 import { createServer } from 'node:http'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
+import { WebSocketServer } from 'ws'
 import { MINUTE } from './catalogue.js'
-import { timestamp } from './clock.js'
+import { floor, isOpen, timestamp } from './clock.js'
+import { coinapi } from './coinapiWs.js'
 import { Engine } from './engine.js'
 import { history } from './historyHttp.js'
+import { massive } from './massiveWs.js'
 import { modes, readScript } from './modes.js'
+
+const dialects = { '/stocks': massive, '/coinapi/v1/': coinapi, '/v1/': coinapi }
+// Large enough for one subscribe frame naming a whole stock universe.
+const MAX_MESSAGE = 1024 * 1024
+const MAX_BACKLOG = 256 * 1024
+const MAX_CLIENTS = 128
+const wss = new WebSocketServer({ noServer: true, clientTracking: false, maxPayload: MAX_MESSAGE })
 
 export function guard(env) {
   if (!['development', 'test'].includes(env.NODE_ENV)) {
@@ -46,6 +56,113 @@ export function config(args, env) {
   }
 }
 
+export class Hub {
+  clients = new Set()
+
+  constructor(engine) {
+    this.engine = engine
+  }
+
+  connect(path, io) {
+    const dialect = dialects[path]
+    const client = {
+      io, dialect, auth: false, filters: new Map(), i: 0, q: 0, last: -Infinity,
+      receive: msg => dialect.receive(client, msg, this.engine)
+    }
+    this.clients.add(client)
+    return client
+  }
+
+  pulse(now) {
+    const { tickMs, fault } = this.engine.cfg
+    const shared = new Map()
+    // Every client sees the same print of a symbol.
+    const print = (asset, t) => {
+      if (!shared.has(asset)) {
+        const p = this.engine.print(asset, t)
+        if (fault === 'fault-crossed') [p.bid, p.ask] = [p.ask, p.bid]
+        if (fault === 'fault-locked') p.bid = p.ask
+        shared.set(asset, p)
+      }
+      return shared.get(asset)
+    }
+    for (const c of this.clients) {
+      if (!c.auth || !c.filters.size || (fault === 'fault-stale' && c.last !== -Infinity)) continue
+      const t = floor(now, c.dialect.stock && !isOpen(now) ? 5000 : tickMs)
+      if (t <= c.last) continue
+      c.last = t
+      for (const message of c.dialect.messages(c, t, asset => print(asset, t))) c.io.send(message)
+    }
+  }
+
+  heartbeat() {
+    for (const c of this.clients) {
+      c.io.ping()
+      if (c.auth) c.io.send(c.dialect.heartbeat)
+    }
+  }
+
+  start() {
+    const run = () => {
+      if (this.clients.size) this.pulse(this.engine.cfg.now())
+      const ms = this.engine.cfg.tickMs
+      const wall = Date.now()
+      this.timer = setTimeout(run, Math.min(ms - wall % ms, 5000 - wall % 5000))
+    }
+    run()
+    this.beat = setInterval(() => this.heartbeat(), 15000)
+  }
+
+  stop() {
+    clearTimeout(this.timer)
+    clearInterval(this.beat)
+    for (const c of this.clients) c.io.destroy()
+  }
+}
+
+function upgrade(req, socket, head, hub) {
+  const abort = () => socket.destroy()
+  socket.on('error', abort)
+  // The consumers are server processes, so a browser Origin is always refused.
+  if (!Object.hasOwn(dialects, req.url) || req.headers.origin || hub.clients.size >= MAX_CLIENTS) {
+    return socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
+  }
+  wss.handleUpgrade(req, socket, head, ws => {
+    socket.off('error', abort)
+    attach(ws, req.url, hub)
+  })
+}
+
+function attach(ws, path, hub) {
+  let alive = true
+  const client = hub.connect(path, {
+    send(data) {
+      if (ws.readyState !== ws.OPEN) return
+      if (ws.bufferedAmount > MAX_BACKLOG) return ws.terminate()
+      ws.send(JSON.stringify(data))
+    },
+    ping() {
+      if (!alive) return ws.terminate()
+      alive = false
+      if (ws.readyState === ws.OPEN) ws.ping()
+    },
+    close: code => ws.close(code),
+    destroy: () => ws.terminate()
+  })
+  ws.on('pong', () => { alive = true })
+  // ws sends the matching close code itself. The listener only prevents a crash.
+  ws.on('error', () => {})
+  ws.on('close', () => hub.clients.delete(client))
+  ws.on('message', (data, binary) => {
+    if (ws.readyState !== ws.OPEN) return
+    if (binary) return ws.close(1003)
+    let packet
+    try { packet = JSON.parse(data.toString()) } catch { return ws.close(1007) }
+    if (!packet || typeof packet !== 'object' || Array.isArray(packet)) return ws.close(1008)
+    client.receive(packet)
+  })
+}
+
 export function createService(cfg, handleRequest = history) {
   guard(process.env)
   const engine = new Engine(cfg)
@@ -55,7 +172,14 @@ export function createService(cfg, handleRequest = history) {
       res.end()
     })
   })
-  server.shutdown = () => server.close()
+  const hub = new Hub(engine)
+  server.on('upgrade', (req, socket, head) => upgrade(req, socket, head, hub))
+  server.once('listening', () => hub.start())
+  server.once('close', () => hub.stop())
+  server.shutdown = () => {
+    hub.stop()
+    server.close()
+  }
   return server
 }
 
